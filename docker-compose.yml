@@ -1,0 +1,200 @@
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: rec_kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+      - "${KAFKA_HOST_PORT:-29092}:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:${KAFKA_HOST_PORT:-29092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: ${KAFKA_PARTITIONS:-3}
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - recommendation_network
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list > /dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: rec_postgres
+    restart: unless-stopped
+    ports:
+      - "${POSTGRES_HOST_PORT:-${POSTGRES_PORT:-5432}}:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/seed_db.sql:/docker-entrypoint-initdb.d/seed_db.sql:ro
+    networks:
+      - recommendation_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: rec_redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_HOST_PORT:-${REDIS_PORT:-6379}}:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - recommendation_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  event_ingestion_api:
+    build:
+      context: .
+      dockerfile: services/event_ingestion_api/Dockerfile
+    container_name: rec_event_ingestion_api
+    restart: unless-stopped
+    ports:
+      - "${API_PORT:-8000}:8000"
+    environment:
+      SERVICE_NAME: event-ingestion-api
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-user_interactions}
+      KAFKA_PARTITIONS: ${KAFKA_PARTITIONS:-3}
+      KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
+      KAFKA_PRODUCER_RETRIES: ${KAFKA_PRODUCER_RETRIES:-5}
+      KAFKA_PRODUCER_RETRY_BACKOFF_MS: ${KAFKA_PRODUCER_RETRY_BACKOFF_MS:-200}
+      KAFKA_PRODUCER_DELIVERY_TIMEOUT_MS: ${KAFKA_PRODUCER_DELIVERY_TIMEOUT_MS:-15000}
+      KAFKA_PRODUCER_FLUSH_TIMEOUT_SEC: ${KAFKA_PRODUCER_FLUSH_TIMEOUT_SEC:-10.0}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - recommendation_network
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3).read()\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  profile_update_service:
+    build:
+      context: .
+      dockerfile: services/profile_update_service/Dockerfile
+    container_name: rec_profile_update_service
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: profile-update-service
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-user_interactions}
+      KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-profile-update-group}
+      KAFKA_AUTO_OFFSET_RESET: ${KAFKA_AUTO_OFFSET_RESET:-earliest}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_POOL_SIZE: ${POSTGRES_POOL_SIZE:-5}
+      POSTGRES_MAX_OVERFLOW: ${POSTGRES_MAX_OVERFLOW:-10}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_DB: ${REDIS_DB:-0}
+      REDIS_SOCKET_TIMEOUT_SEC: ${REDIS_SOCKET_TIMEOUT_SEC:-2.0}
+      DB_MAX_RETRIES: ${DB_MAX_RETRIES:-3}
+      DB_RETRY_BACKOFF_SEC: ${DB_RETRY_BACKOFF_SEC:-0.5}
+      WORKER_POLL_TIMEOUT_SEC: ${WORKER_POLL_TIMEOUT_SEC:-1.0}
+      WORKER_RETRY_SLEEP_SEC: ${WORKER_RETRY_SLEEP_SEC:-2.0}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - recommendation_network
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qa 'profile_update_service.src.consumer' /proc/1/cmdline || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  recommendation_api:
+    build:
+      context: .
+      dockerfile: services/recommendation_api/Dockerfile
+    container_name: rec_recommendation_api
+    restart: unless-stopped
+    ports:
+      - "${RECOMMENDATION_API_PORT:-8001}:8001"
+    environment:
+      SERVICE_NAME: recommendation-api
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_POOL_SIZE: ${POSTGRES_POOL_SIZE:-5}
+      POSTGRES_MAX_OVERFLOW: ${POSTGRES_MAX_OVERFLOW:-10}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_DB: ${REDIS_DB:-0}
+      REDIS_CACHE_TTL: ${REDIS_CACHE_TTL:-3600}
+      REDIS_VIEWED_TTL: ${REDIS_VIEWED_TTL:-3600}
+      REDIS_SOCKET_TIMEOUT_SEC: ${REDIS_SOCKET_TIMEOUT_SEC:-2.0}
+      MAX_RECOMMENDATIONS: ${MAX_RECOMMENDATIONS:-5}
+      TOP_CATEGORIES_LIMIT: ${TOP_CATEGORIES_LIMIT:-5}
+      CANDIDATE_FETCH_LIMIT: ${CANDIDATE_FETCH_LIMIT:-50}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - recommendation_network
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3).read()\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+volumes:
+  kafka_data:
+  postgres_data:
+  redis_data:
+
+networks:
+  recommendation_network:
+    driver: bridge
